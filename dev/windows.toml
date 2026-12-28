@@ -1,0 +1,9 @@
+# For building on Windows with Rust's GNU toolchain and no other tools installed:
+#
+#   cargo --config dev/windows.toml test --no-default-features
+#
+# The real windows-link needs a dlltool that Rust doesn't bring along. The stand-in links the import
+# libraries that Rust does ship. Linux and Docker builds don't use any of this.
+[patch.crates-io]
+windows-link = { path = "dev/windows-link" }
+windows-link-0-101 = { package = "windows-link", path = "dev/windows-link-0.101" }

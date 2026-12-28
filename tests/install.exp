@@ -1,0 +1,20 @@
+# Runs the installer and answers its questions like someone who only presses Enter.
+#   expect tests/install.exp "command that starts it" [connected]
+# With "connected", it has to find Radarr and Sonarr by itself.
+set timeout 900
+set password "a long password"
+spawn bash -c [lindex $argv 0]
+expect {
+    -re {Address of [^:]*:[^\n]*: $} {
+        if {[lindex $argv 1] eq "connected"} { puts "\nIt didn't find Radarr or Sonarr."; exit 1 }
+        send "\r"; exp_continue
+    }
+    -re {\[[Yy]/[Nn]\] $} { send "\r"; exp_continue }
+    -re {Port for Pairr \[5056\]: $} { send "\r"; exp_continue }
+    -re {Name \[admin\]: $} { send "\r"; exp_continue }
+    -re {Password \([^\n]*: $} { send "$password\r"; exp_continue }
+    -re {Repeat it: $} { send "$password\r"; exp_continue }
+    timeout { puts "\nThe installer hangs."; exit 1 }
+    eof
+}
+exit [lindex [wait] 3]

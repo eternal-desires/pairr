@@ -1,0 +1,70 @@
+# Push a tag like v1.3.0 to release that version. Every Pairr that may install updates gets it within hours.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+env:
+  IMAGE: ghcr.io/eternal-desires/pairr
+jobs:
+  tests:
+    uses: ./.github/workflows/ci.yml
+
+  image:
+    needs: tests
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag has to be the version in Cargo.toml
+        run: test "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)" = "$GITHUB_REF_NAME"
+      - run: docker build -t "$IMAGE:${GITHUB_REF_NAME#v}-${{ matrix.arch }}" .
+      - run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - run: docker push "$IMAGE:${GITHUB_REF_NAME#v}-${{ matrix.arch }}"
+
+  # The image comes first. Once the release is there, everyone's Pairr starts asking for it.
+  release:
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - run: |
+          version="${GITHUB_REF_NAME#v}"
+          docker buildx imagetools create -t "$IMAGE:$version" -t "$IMAGE:latest" "$IMAGE:$version-amd64" "$IMAGE:$version-arm64"
+      - run: |
+          version="${GITHUB_REF_NAME#v}"
+          tar -czf pairr-server.tar.gz setup.sh docker-compose.yml pairr-update .env.example
+          title="$(sed -n "s/^## \($version .*\)/\1/p" CHANGELOG.md)"
+          awk -v v="$version" '/^## /{on = $2 == v; next} on' CHANGELOG.md > notes.md
+          test -n "$title" && test -s notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$title" --notes-file notes.md install.sh pairr-server.tar.gz
+
+  # What someone new would do.
+  try:
+    needs: release
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq expect
+      - run: expect tests/install.exp "curl -fsSL https://github.com/eternal-desires/pairr/releases/latest/download/install.sh | sudo bash"
+      - run: curl -fsS http://localhost:5056/api/health && docker exec pairr pairr --version | grep -F "${GITHUB_REF_NAME#v}"

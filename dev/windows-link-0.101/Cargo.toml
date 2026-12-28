@@ -1,0 +1,9 @@
+[package]
+name = "windows-link"
+version = "0.101.0"
+edition = "2021"
+
+[lib]
+path = "../windows-link/src/lib.rs"
+
+[workspace]

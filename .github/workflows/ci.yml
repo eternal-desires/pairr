@@ -1,0 +1,23 @@
+name: Tests
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  code:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked
+      - run: shellcheck -S warning install.sh setup.sh pairr-update tests/server.sh
+  # Installs Pairr next to the real Radarr and Sonarr, uses it, and updates it.
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash tests/server.sh

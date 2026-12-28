@@ -1,0 +1,7 @@
+/target/
+/data/
+/dist/
+/jar
+.env
+*.old
+docker-compose.override.yml

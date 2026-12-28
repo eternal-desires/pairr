@@ -1,0 +1,24 @@
+# Pairr. The settings are in .env (setup.sh makes it, see .env.example).
+# Updating replaces this file. Put changes of your own into docker-compose.override.yml.
+services:
+  pairr:
+    image: ${PAIRR_IMAGE:-ghcr.io/eternal-desires/pairr:latest}
+    container_name: pairr
+    restart: unless-stopped
+    # Pairr shares the server's network, so http://localhost:7878 in its settings means what it says.
+    network_mode: host
+    user: "${PUID:-1000}:${PGID:-1000}"
+    environment:
+      PAIRR_ADDR: ${PAIRR_BIND:-0.0.0.0}:${PAIRR_PORT:-5056}
+      PAIRR_TRUST_PROXY: ${PAIRR_TRUST_PROXY:-false}
+      PAIRR_UPDATER: ${PAIRR_UPDATER:-false}
+      PAIRR_RADARR_URL: ${PAIRR_RADARR_URL:-}
+      PAIRR_RADARR_KEY: ${PAIRR_RADARR_KEY:-}
+      PAIRR_SONARR_URL: ${PAIRR_SONARR_URL:-}
+      PAIRR_SONARR_KEY: ${PAIRR_SONARR_KEY:-}
+      PAIRR_JELLYFIN_URL: ${PAIRR_JELLYFIN_URL:-}
+    volumes:
+      - ./data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]

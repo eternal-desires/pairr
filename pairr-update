@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Updates Pairr to the newest release. If the new version doesn't start, the one before it comes back.
+#
+# setup.sh puts this in /usr/local/sbin. systemd runs it when Pairr asks for it, by putting a file into its
+# data folder (pairr-update.path). By hand:  sudo pairr-update
+set -euo pipefail
+
+[ "$(id -u)" -eq 0 ] || { echo "please run this as root:  sudo pairr-update" >&2; exit 1; }
+DIR=""
+. /etc/default/pairr-update
+cd "${DIR:?is missing in /etc/default/pairr-update}"
+exec 9>/run/pairr-update.lock
+flock 9
+
+# What Pairr writes into its folder isn't trusted. Nothing of it is read, and files are only removed or
+# replaced, so a link in their place leads nowhere.
+rm -rf -- ./data/update-request ./data/update-result
+finish() { # updated | current | failed | undone
+  local note
+  note="$(mktemp "$DIR/.update-result.XXXXXX")"
+  echo "$1" > "$note"
+  chmod 644 "$note"
+  mv -fT -- "$note" ./data/update-result
+}
+
+if docker compose version >/dev/null 2>&1; then DC=(docker compose); else DC=(docker-compose); fi
+id_of() { docker image inspect -f '{{.Id}}' "$1" 2>/dev/null || true; }
+start() { "${DC[@]}" up -d; }
+runs() { # answers twice in a row, a few seconds apart
+  local good=0
+  for _ in $(seq 1 30); do
+    if docker exec pairr pairr healthcheck >/dev/null 2>&1; then good=$((good + 1)); else good=0; fi
+    [ "$good" -lt 2 ] || return 0
+    sleep 3
+  done
+  return 1
+}
+
+image="$(docker inspect -f '{{.Config.Image}}' pairr)"
+before="$(docker inspect -f '{{.Image}}' pairr)"
+echo "Looking for a new $image"
+if ! "${DC[@]}" pull; then
+  echo "The download didn't work. Nothing changed." >&2
+  finish failed
+  exit 1
+fi
+after="$(id_of "$image")"
+if [ "$before" = "$after" ]; then
+  echo "This is the newest version already."
+  finish current
+  exit 0
+fi
+
+# The old image keeps a name, to go back to it.
+older="$(id_of pairr-previous:latest)"
+docker tag "$before" pairr-previous:latest
+if start && runs; then
+  echo "Pairr is updated: $(docker exec pairr pairr --version)"
+  finish updated
+  # Only the version from before is kept, not the ones before that.
+  if [ -n "$older" ] && [ "$older" != "$before" ] && [ "$older" != "$after" ]; then
+    docker image rm "$older" >/dev/null 2>&1 || true
+  fi
+  exit 0
+fi
+
+echo "The new version doesn't start. Its log:" >&2
+docker logs --tail 40 pairr >&2 || true
+echo "Going back to the version before it." >&2
+docker tag pairr-previous:latest "$image"
+finish undone
+start
+runs || echo "The old version doesn't start either." >&2
+exit 1
