@@ -1,4 +1,4 @@
-//! A pretend Radarr, Sonarr, Jellyfin and TMDB, for the tests and the demo.
+//! A pretend Radarr, Sonarr, Jellyfin and TMDB, and places to send messages to, for the tests and the demo.
 //!
 //! The rules follow the source of Radarr 7.1.2, Sonarr 4.0.20 and Jellyfin 12.4: which fields are in
 //! which answer, what gets refused, and how monitoring a season spreads to its episodes.
@@ -48,6 +48,10 @@ pub struct World {
     pub jellyfin_sessions: usize,
     /// The newest version on GitHub.
     pub release: Option<Value>,
+    /// What arrived at the message services, with the service first. Emails are there as they came.
+    pub messages: Vec<(String, Value)>,
+    /// How the message services answer next, instead of taking the message: a status, "Retry-After" and a body.
+    pub refusals: Vec<(u16, &'static str, Value)>,
     /// Answers with an error, as if it was broken.
     pub sonarr_down: bool,
     /// Bytes per second. Downloads stand still at 0, so that tests can look at them.
@@ -60,6 +64,7 @@ pub struct World {
 pub struct Mock {
     pub world: Arc<Mutex<World>>,
     pub address: SocketAddr,
+    pub mail_port: u16,
 }
 
 type Shared = State<Arc<Mutex<World>>>;
@@ -72,7 +77,10 @@ impl Mock {
         let address = listener.local_addr().unwrap();
         let router = router(world.clone());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        Mock { world, address }
+        let mail = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mail_port = mail.local_addr().unwrap().port();
+        tokio::spawn(mail_server(mail, world.clone()));
+        Mock { world, address, mail_port }
     }
 
     pub fn url(&self, service: &str) -> String {
@@ -98,6 +106,71 @@ pub fn indexers(names: &[&str]) -> Vec<Value> {
         json!({"id": index + 1, "name": format!("{name} (Prowlarr)"), "protocol": if torrent { "torrent" } else { "usenet" }, "priority": 25,
             "enableRss": true, "enableAutomaticSearch": true, "enableInteractiveSearch": true, "supportsRss": true, "supportsSearch": true, "fields": fields})
     }).collect()
+}
+
+/// The token of every message service, and the password of the mail server, where the user is "pairr".
+pub const MESSAGE_SECRET: &str = "message-secret";
+
+fn take(State(world): Shared, service: &str, body: Value, answer: Value) -> Response {
+    let mut world = world.lock().unwrap();
+    // Refused messages are kept too, so that tests see each attempt.
+    world.messages.push((service.into(), body));
+    if world.refusals.is_empty() {
+        return Json(answer).into_response();
+    }
+    let (status, wait, body) = world.refusals.remove(0);
+    let mut response = (StatusCode::from_u16(status).unwrap(), Json(body)).into_response();
+    if !wait.is_empty() {
+        response.headers_mut().insert("retry-after", wait.parse().unwrap());
+    }
+    response
+}
+
+/// Speaks just enough SMTP to take a message.
+async fn mail_server(listener: tokio::net::TcpListener, world: Arc<Mutex<World>>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    // "\0pairr\0message-secret" in base64.
+    const LOGIN: &str = "AUTH PLAIN AHBhaXJyAG1lc3NhZ2Utc2VjcmV0";
+    while let Ok((stream, _)) = listener.accept().await {
+        let world = world.clone();
+        tokio::spawn(async move {
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let (mut signed_in, mut letter) = (false, None::<String>);
+            write.write_all(b"220 mail ESMTP\r\n").await.unwrap();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(text) = &mut letter {
+                    if line != "." {
+                        *text += &format!("{line}\n");
+                        continue;
+                    }
+                    world.lock().unwrap().messages.push(("email".into(), json!(letter.take())));
+                    write.write_all(b"250 2.0.0 Taken\r\n").await.unwrap();
+                    continue;
+                }
+                let answer = match line.split([' ', ':']).next().unwrap_or("") {
+                    "EHLO" => "250-mail\r\n250-AUTH PLAIN\r\n250 8BITMIME",
+                    "AUTH" if line == LOGIN => {
+                        signed_in = true;
+                        "235 2.7.0 Welcome"
+                    }
+                    "AUTH" => "535 5.7.8 Username and password not accepted",
+                    "MAIL" | "RCPT" if !signed_in => "530 5.7.0 Sign in first",
+                    "RCPT" if line.contains("nobody@") => "550 5.1.1 No such user here",
+                    "MAIL" | "RCPT" | "RSET" | "NOOP" => "250 2.1.0 Fine",
+                    "DATA" => {
+                        letter = Some(String::new());
+                        "354 Go ahead"
+                    }
+                    "QUIT" => "221 2.0.0 Bye",
+                    _ => "502 5.5.1 What?",
+                };
+                if write.write_all(format!("{answer}\r\n").as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
 }
 
 fn update_indexer(list: &mut [Value], id: i64, query: &str, body: Value) -> Response {
@@ -174,6 +247,54 @@ fn router(world: Arc<Mutex<World>>) -> Router {
                 Some(release) => Json(release.clone()).into_response(),
                 None => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response(),
             }
+        }))
+        .route("/discord/api/webhooks/1/{token}", post(|s: Shared, uri: axum::http::Uri, Path(token): Path<String>, body: Json<Value>| async move {
+            if token != MESSAGE_SECRET {
+                return (StatusCode::NOT_FOUND, Json(json!({"message": "Unknown Webhook", "code": 10015}))).into_response();
+            }
+            assert_eq!(uri.query(), Some("wait=true"));
+            let embed = &body["embeds"][0];
+            assert!((1..=256).contains(&embed.text("title").chars().count()));
+            assert!([&embed["url"], &embed["thumbnail"]["url"]].iter().all(|url| url.is_null() || url.as_str().unwrap().starts_with("http")));
+            take(s, "discord", body.0, json!({"id": "1"}))
+        }))
+        .route("/slack/services/T0/B0/{token}", post(|s: Shared, Path(token): Path<String>, body: Json<Value>| async move {
+            if token != MESSAGE_SECRET {
+                return (StatusCode::NOT_FOUND, "no_team").into_response();
+            }
+            assert!(!body.text("text").is_empty());
+            take(s, "slack", body.0, json!("ok"))
+        }))
+        .route("/telegram/{bot}/sendMessage", post(|s: Shared, Path(bot): Path<String>, body: Json<Value>| async move {
+            if bot != format!("bot1:{MESSAGE_SECRET}") {
+                return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error_code": 401, "description": "Unauthorized"}))).into_response();
+            }
+            assert!(!body.text("chat_id").is_empty() && !body.text("text").is_empty());
+            take(s, "telegram", body.0, json!({"ok": true}))
+        }))
+        .route("/ntfy", post(|s: Shared, headers: HeaderMap, body: Json<Value>| async move {
+            if headers.get("authorization").is_none_or(|v| v != &format!("Bearer {MESSAGE_SECRET}")) {
+                return (StatusCode::FORBIDDEN, Json(json!({"code": 40301, "http": 403, "error": "forbidden"}))).into_response();
+            }
+            assert!(!body.text("topic").is_empty() && body["tags"].is_array());
+            take(s, "ntfy", body.0, json!({"id": "1", "event": "message"}))
+        }))
+        .route("/pushover/1/messages.json", post(|s: Shared, body: Json<Value>| async move {
+            if body.text("token") != MESSAGE_SECRET {
+                return (StatusCode::BAD_REQUEST, Json(json!({"token": "invalid", "errors": ["application token is invalid"], "status": 0}))).into_response();
+            }
+            assert!(!body.text("user").is_empty() && !body.text("message").is_empty());
+            take(s, "pushover", body.0, json!({"status": 1}))
+        }))
+        .route("/gotify/message", post(|s: Shared, headers: HeaderMap, body: Json<Value>| async move {
+            if headers.get("x-gotify-key").is_none_or(|v| v != MESSAGE_SECRET) {
+                return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Unauthorized", "errorCode": 401, "errorDescription": "you need to provide a valid access token"}))).into_response();
+            }
+            take(s, "gotify", body.0, json!({"id": 1}))
+        }))
+        .route("/hook/", post(|s: Shared, headers: HeaderMap, mut body: Json<Value>| async move {
+            body["authorization"] = json!(headers.get("authorization").and_then(|v| v.to_str().ok()));
+            take(s, "webhook", body.0, json!({}))
         }))
         // Radarr and Sonarr answer unknown addresses with their web page.
         .fallback(|| async { axum::response::Html("<html>the web interface</html>") })

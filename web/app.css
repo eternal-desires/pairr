@@ -167,6 +167,14 @@ main { padding: 32px var(--side) 80px; max-width: 1680px; margin: 0 auto; outlin
 .users > li, .indexers > li { grid-template-columns: minmax(0, 1fr) auto; }
 .indexers select { width: 210px; }
 .users .actions { justify-content: flex-end; }
+.settings .head { flex-wrap: nowrap; align-items: flex-start; margin-bottom: 0; }
+.settings .head .btn { flex: none; }
+.services { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px; }
+.services button { display: grid; gap: 2px; align-content: start; width: 100%; height: 100%; padding: 12px 14px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: transparent; text-align: left; }
+.services button:hover { background: var(--raised); border-color: var(--violet-soft); }
+.services strong { font-weight: 500; }
+.services span { color: var(--muted); font-size: 14px; }
+.actions .first { margin-right: auto; }
 
 /* ---------- signing in, dialogs, messages ---------- */
 .login { min-height: 100dvh; display: grid; place-content: center; padding: 24px; }
@@ -241,7 +249,7 @@ dialog.picker[open] { display: flex; }
 .picker .foot .actions { margin: 0; }
 .picker .foot .hint { margin-bottom: 12px; font-size: 14px; }
 .picker .foot .primary { min-width: 200px; transition: background .2s, opacity .2s; }
-#toasts { position: fixed; z-index: 20; left: 50%; bottom: 28px; translate: -50% 0; display: grid; gap: 8px; width: max-content; max-width: calc(100vw - 32px); pointer-events: none; }
+#toasts { position: fixed; inset: auto auto 28px 50%; translate: -50% 0; margin: 0; padding: 0; border: 0; overflow: visible; background: none; display: grid; gap: 8px; width: max-content; max-width: calc(100vw - 32px); pointer-events: none; }
 #toasts div { padding: 12px 18px; border-radius: var(--radius); background: var(--text); color: var(--bg); font-weight: 500; box-shadow: -3px 0 var(--magenta), 3px 0 var(--cyan); }
 
 /* ---------- small screens ---------- */

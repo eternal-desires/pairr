@@ -76,6 +76,12 @@ pub struct Options {
     pub releases_url: String,
     /// Whether the service that installs updates is there.
     pub updater: bool,
+    /// Only the tests use other ones.
+    pub telegram_url: String,
+    pub pushover_url: String,
+    /// How long to wait before each further attempt at a notification. All of them together have to be
+    /// shorter than the quiet time before an update, because a restart forgets what is still waiting.
+    pub retries: [Duration; 2],
 }
 
 impl Default for Options {
@@ -86,6 +92,9 @@ impl Default for Options {
             patience: Duration::from_secs(25),
             releases_url: crate::updates::LATEST.into(),
             updater: false,
+            telegram_url: "https://api.telegram.org".into(),
+            pushover_url: "https://api.pushover.net".into(),
+            retries: [Duration::from_secs(10), Duration::from_secs(60)],
         }
     }
 }
@@ -103,6 +112,7 @@ pub struct App {
     pub applying: tokio::sync::Mutex<()>,
     pub searches: Searches,
     pub updates: crate::updates::Updates,
+    pub lines: crate::notify::Lines,
     /// When someone last did something, other than looking at pages.
     pub last_change: AtomicI64,
     cache: Mutex<HashMap<Slot, Arc<Entry>>>,
@@ -122,6 +132,7 @@ impl App {
             applying: Default::default(),
             searches: Default::default(),
             updates: Default::default(),
+            lines: Default::default(),
             last_change: AtomicI64::new(0),
             cache: Default::default(),
             generation: AtomicU64::new(0),

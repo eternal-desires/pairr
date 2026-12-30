@@ -95,6 +95,39 @@ pairr POST /download '{"kind": "show", "id": 424536, "seasons": [1]}' >/dev/null
 frieren="$(arr sonarr GET 'series?tvdbId=424536' | jq -r '.[0].path')"
 [[ "$frieren" == /media/anime/* ]] || fail "the anime went to $frieren"
 
+step "Notifications through a real mail server, ntfy and Gotify"
+docker run -d --name mailpit -p 1025:1025 -p 8025:8025 -e MP_SMTP_AUTH=pairr:mail-secret -e MP_SMTP_AUTH_ALLOW_INSECURE=true axllent/mailpit >/dev/null
+docker run -d --name ntfy -p 8090:80 binwiederhier/ntfy serve >/dev/null
+docker run -d --name gotify -p 8091:80 -e GOTIFY_DEFAULTUSER_NAME=admin -e GOTIFY_DEFAULTUSER_PASS=admin gotify/server >/dev/null
+until_ok 60 curl -fsS http://localhost:8025/readyz
+until_ok 60 curl -fsS http://localhost:8090/v1/health
+until_ok 60 curl -fsS http://localhost:8091/health
+gotify() { curl -fsS -u admin:admin -H 'Content-Type: application/json' "http://localhost:8091/$1" "${@:2}"; }
+token="$(gotify application -d '{"name": "Pairr"}' | jq -r .token)"
+tell() { pairr POST "/notifications$1" "$(jq -n --arg via "$2" --argjson values "$3" '{$via, on: true, $values, address: "http://pairr.example.com"}')"; }
+mail='{"host": "localhost", "port": "1025", "security": "none", "user": "pairr", "password": "mail-secret", "from": "pairr@example.com", "to": "ada@example.com"}'
+tell "" email "$mail" >/dev/null
+tell "" ntfy '{"server": "http://localhost:8090", "topic": "pairr"}' >/dev/null
+tell "" gotify "{\"server\": \"http://localhost:8091\", \"token\": \"$token\"}" >/dev/null
+# This mail server has no encryption, and Pairr must not send the password without it.
+! tell /test email "$(jq '.security = "starttls"' <<<"$mail")" 2>/dev/null || fail "it sent an email without encryption"
+! tell /test email "$(jq '.password = "wrong"' <<<"$mail")" 2>/dev/null || fail "the wrong password worked"
+pairr POST /users '{"name": "mia", "password": "a long password"}' >/dev/null
+mia() { curl -fsS -b mia.jar -c mia.jar -H 'X-Pairr: 1' -H 'Content-Type: application/json' "http://localhost:5056/api$1" -d "$2"; }
+mia /login '{"name": "mia", "password": "a long password"}' >/dev/null
+same "$(mia /download '{"kind": "movie", "id": 155}' | jq .started)" false "mia has to ask"
+arrived() { pairr GET /notifications | jq -e '[.channels[].last.error] == ["", "", ""]'; }
+until_ok 60 arrived
+request="$(pairr GET /requests | jq '.requests[0].id')"
+heading="mia requested The Dark Knight (2008)" link="http://pairr.example.com/#/requests/$request"
+letter="$(curl -fsS http://localhost:8025/api/v1/messages | jq '.messages[0]')"
+same "$(jq -r '[.Subject, .From.Address, .To[0].Address] | join(" ")' <<<"$letter")" "$heading pairr@example.com ada@example.com" "the email"
+letter="$(curl -fsS "http://localhost:8025/api/v1/message/$(jq -r .ID <<<"$letter")")"
+for part in Text HTML; do jq -r ".$part" <<<"$letter" | grep -qF "$link" || fail "the $part of the email has no link"; done
+same "$(curl -fsS 'http://localhost:8090/pairr/json?poll=1' | jq -r '[.title, .click] | join(" ")')" "$heading $link" "ntfy"
+same "$(gotify message | jq -r '.messages[0] | [.title, .extras["client::notification"].click.url] | join(" ")')" "$heading $link" "Gotify"
+docker rm -f mailpit ntfy gotify >/dev/null
+
 # New versions only go to the registry, so the updater has to download them.
 publish() { # Dockerfile lines
   docker tag "$IMAGE" keep

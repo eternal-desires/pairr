@@ -49,7 +49,14 @@ async fn main() {
     let _ = std::fs::remove_dir_all(&folder);
     mock.world().release = Some(json!({"tag_name": "v99.0.0", "name": "99.0.0 \"Encore\"", "html_url": "https://github.com/eternal-desires/pairr/releases",
         "body": "- A made-up version, to see what an update looks like\n- Installing it takes ten seconds here,\n  and then doesn't work"}));
-    let options = Options { tmdb_url: mock.url("tmdb"), releases_url: mock.url("github"), updater: true, ..Options::default() };
+    let options = Options {
+        tmdb_url: mock.url("tmdb"),
+        releases_url: mock.url("github"),
+        telegram_url: mock.url("telegram"),
+        pushover_url: mock.url("pushover"),
+        updater: true,
+        ..Options::default()
+    };
     let app = App::new(&folder, options).unwrap();
     // Stands in for the service on the server.
     tokio::spawn(async move {
@@ -97,6 +104,8 @@ async fn main() {
             .unwrap();
     }
     println!("Radarr {} with the key {RADARR_KEY}\nSonarr {} with the key {SONARR_KEY}", mock.url("radarr"), mock.url("sonarr"));
+    println!("Notifications: {} or {} and so on, with the token {MESSAGE_SECRET}", mock.url(&format!("discord/api/webhooks/1/{MESSAGE_SECRET}")), mock.url("gotify"));
+    println!("Mail server 127.0.0.1:{} without encryption, user pairr, password {MESSAGE_SECRET}", mock.mail_port);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:5056").await.unwrap();
     println!("Open http://localhost:5056");
     let service = router(app).into_make_service_with_connect_info::<SocketAddr>();

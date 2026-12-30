@@ -66,7 +66,11 @@ async function api(method, path, body) {
 
 function toast(message) {
   const element = h('div', {}, message);
-  $('#toasts').append(element);
+  const box = $('#toasts');
+  box.append(element);
+  // Whatever opened last is in front. Without this, an open dialog covers the message.
+  if (box.matches(':popover-open')) box.hidePopover();
+  box.showPopover();
   setTimeout(() => element.remove(), 4500);
 }
 
@@ -945,7 +949,7 @@ function denyDialog(request, reload) {
   });
 }
 
-async function requestsPage() {
+async function requestsPage(page, wanted) {
   const holder = h('div');
   const load = async () => {
     const { requests } = await api('GET', '/requests');
@@ -968,8 +972,18 @@ async function requestsPage() {
               (me.admin ? !open : open) && h('button.btn.small', { onclick: action(async () => { await api('DELETE', `/requests/${r.id}`); await load(); refreshCounts(); }) }, open ? 'Withdraw' : 'Remove from list')));
         }))
       : empty('No requests yet', me.canDownload ? 'What you and others download through Pairr is listed here.' : 'Search for a movie or show and request it. An admin then approves it.'));
+    return requests;
   };
-  await load();
+  const all = await load();
+  if (wanted) {
+    // Someone came from a notification. Reloading the page later shouldn't open the dialog again.
+    page.hash = '#/requests';
+    history.replaceState(null, '', page.hash);
+    const request = all.find((r) => r.id === Number(wanted));
+    if (!request) toast('That request is gone');
+    else if (request.decision !== 'pending') toast(request.decidedBy ? `${request.decidedBy} already decided on that request` : 'That request is settled');
+    else if (me.admin) approveDialog(request, load);
+  }
   return h('div', {}, h('div.head', {}, h('h1', {}, 'Requests')), holder);
 }
 
@@ -980,11 +994,11 @@ async function settingsPage(page) {
   const draw = async () => {
     const parts = [h('h1', {}, 'Settings')];
     if (me.admin) {
-      const [settings, { users }, rules, updates] = await Promise.all([api('GET', '/settings'), api('GET', '/users'), api('GET', '/rules'), api('GET', '/updates')]);
+      const [settings, { users }, rules, updates, notifications] = await Promise.all([api('GET', '/settings'), api('GET', '/users'), api('GET', '/rules'), api('GET', '/updates'), api('GET', '/notifications')]);
       const about = updatesSection(updates, page);
       // A new version is worth seeing first. Otherwise this isn't what someone opens the settings for.
       if (updates.newer) parts.push(about);
-      parts.push(serviceForm('movie', 'Radarr', 'http://192.168.1.10:7878', settings.movie, draw), serviceForm('show', 'Sonarr', 'http://192.168.1.10:8989', settings.show, draw), (me.radarr || me.sonarr) && rulesForm(rules, draw), jellyfinForm(settings), tmdbForm(settings, draw), usersSection(users, draw));
+      parts.push(serviceForm('movie', 'Radarr', 'http://192.168.1.10:7878', settings.movie, draw), serviceForm('show', 'Sonarr', 'http://192.168.1.10:8989', settings.show, draw), (me.radarr || me.sonarr) && rulesForm(rules, draw), notificationsSection(notifications), jellyfinForm(settings), tmdbForm(settings, draw), usersSection(users, draw));
       if (!updates.newer) parts.push(about);
     }
     parts.push(accountSection());
@@ -1009,12 +1023,14 @@ function releaseNotes(text) {
   return points.length > 0 && h('ul.notes', {}, points.map((point) => h('li', {}, point)));
 }
 
-function checkedText(seconds) {
-  if (seconds === null) return 'Not checked yet';
-  if (seconds < 90) return 'Checked just now';
+function ago(seconds) {
+  if (seconds < 90) return 'just now';
   const minutes = Math.round(seconds / 60);
-  return minutes < 90 ? `Checked ${minutes} minutes ago` : `Checked ${Math.round(minutes / 60)} hours ago`;
+  if (minutes < 90) return `${minutes} minutes ago`;
+  const hours = Math.round(minutes / 60);
+  return hours < 48 ? `${hours} hours ago` : `${Math.round(hours / 24)} days ago`;
 }
+const checkedText = (seconds) => (seconds === null ? 'Not checked yet' : `Checked ${ago(seconds)}`);
 
 function updatesSection(updates, page) {
   const section = h('section');
@@ -1099,6 +1115,127 @@ function rulesForm(rules, draw) {
       h('div.actions', {},
         h('button.btn.primary', {}, 'Save'),
         rules.active && h('button.btn', { type: 'button', onclick: save(() => ({ reset: true }), 'Radarr and Sonarr keep the current values, and Pairr leaves them alone') }, 'Stop managing this'))));
+}
+
+/** Where the admins hear about new requests. The server describes the services, and what each one needs. */
+function notificationsSection(data) {
+  const section = h('section');
+  /** The badge in the menu counts messages that didn't arrive. */
+  const changed = async (next) => {
+    draw(next);
+    await loadMe();
+  };
+  const draw = (next) => {
+    data = next;
+    const address = h('input', { type: 'text', value: data.address, placeholder: here() });
+    section.replaceChildren(...[
+      h('div.head', {},
+        h('div', {}, h('h2', {}, 'Notifications'), h('p.muted', {}, 'Tell the admins when someone requests something: on Discord, by email, on a phone and more.')),
+        h('button.btn.small', { onclick: () => notificationDialog(data, null, changed) }, 'Add')),
+      data.channels.length > 0 && h('ul.list.users', {}, data.channels.map((channel) => {
+        const service = data.services.find((s) => s.via === channel.via);
+        const { last } = channel;
+        return h('li', {},
+          h('div', {},
+            h('span.title', {}, channel.name),
+            h('div.meta', {}, channel.name !== service.name && h('span', {}, service.name), channel.target && h('span', {}, channel.target),
+              h('span', {}, channel.on ? (channel.downloads ? 'Requests and downloads' : 'Requests') : 'Switched off')),
+            channel.on && last && h(`div.${last.error ? 'is-wanted' : 'is-available'}`, {}, last.error ? `The last message didn't arrive. ${last.error}` : `The last message arrived ${ago(last.ago)}`)),
+          h('div.actions', {},
+            h('button.btn.small', { onclick: action(async () => {
+              try {
+                await api('POST', '/notifications/test', { id: channel.id });
+                toast('Sent. Is it there?');
+              } finally {
+                await changed(await api('GET', '/notifications'));
+              }
+            }) }, 'Send a test'),
+            h('button.btn.small', { onclick: () => notificationDialog(data, channel, changed) }, 'Edit')));
+      })),
+      data.channels.length > 0 && h('form', { onsubmit: action(async () => { draw(await api('PUT', '/notifications', { address: address.value })); toast('Saved'); }) },
+        field("Pairr's address", address, 'Links in the messages go here, so it has to work wherever you read them.'),
+        h('div.actions', {}, h('button.btn.primary', {}, 'Save'))),
+    ].filter(Boolean));
+  };
+  draw(data);
+  return section;
+}
+
+/** The address in the browser, without the page. */
+const here = () => (location.origin + location.pathname).replace(/\/+$/, '');
+
+function notificationDialog(data, channel, done) {
+  openDialog(channel ? channel.name : 'Add a notification', (close, dialog) => {
+    const body = h('div.body');
+    const step = (title, show) => morph(dialog, () => {
+      dialog.querySelector('h2').textContent = title;
+      show();
+    });
+    const choose = () => {
+      body.replaceChildren(
+        h('ul.services', {}, data.services.map((service) => h('li', {},
+          h('button', { type: 'button', onclick: () => step(service.name, () => fill(service)) }, h('strong', {}, service.name), h('span', {}, service.what))))),
+        h('div.actions', {}, cancelButton(close)));
+    };
+    const fill = (service) => {
+      const name = h('input', { type: 'text', maxLength: 60, value: channel?.name ?? '', placeholder: service.name });
+      const downloads = h('input', { type: 'checkbox', checked: channel ? channel.downloads : true });
+      const on = h('input', { type: 'checkbox', checked: channel ? channel.on : true });
+      const result = h('p', { role: 'status', hidden: true });
+      const rows = service.fields.map((f) => {
+        const kept = channel?.saved.includes(f.key);
+        const value = channel ? channel.values[f.key] ?? '' : f.initial;
+        const input = f.options.length
+          ? h('select', { onchange: () => morph(dialog, arrange) }, f.options.map(([option, label]) => h('option', { value: option, selected: option === value }, label)))
+          : h('input', { type: f.secret ? 'password' : 'text', autocomplete: f.secret ? 'new-password' : 'off', value, placeholder: kept ? 'Saved. Fill in to replace it' : f.example });
+        const row = field(f.optional ? `${f.label} (optional)` : f.label, input, f.hint);
+        return { ...f, input, row, needed: !f.optional && !kept && !f.options.length };
+      });
+      /** Shows what matters for the current choices. */
+      const arrange = () => {
+        for (const { only, input, row, needed } of rows) {
+          row.hidden = Boolean(only) && !only[1].includes(rows.find((r) => r.key === only[0]).input.value);
+          input.required = needed && !row.hidden;
+        }
+      };
+      arrange();
+      const form = () => ({
+        id: channel?.id ?? 0, via: service.via, name: name.value, on: on.checked, downloads: downloads.checked, address: here(),
+        values: Object.fromEntries(rows.map(({ key, input }) => [key, input.value])),
+      });
+      const element = h('form', { onsubmit: action(async () => {
+        const next = await api(channel ? 'PUT' : 'POST', channel ? `/notifications/${channel.id}` : '/notifications', form());
+        close();
+        toast('Saved');
+        await done(next);
+      }) },
+        h('p.muted', {}, service.help),
+        rows.map(({ row }) => row),
+        field('Name (optional)', name, 'To tell several of them apart.'),
+        h('div', {},
+          h('label.check', {}, downloads, 'Also for downloads that need no approval'),
+          channel && h('label.check', {}, on, 'Switched on')),
+        result,
+        h('div.actions', {},
+          channel
+            ? h('button.btn.first', { type: 'button', onclick: action(async () => { const next = await api('DELETE', `/notifications/${channel.id}`); close(); toast(`${channel.name} is removed`); await done(next); }) }, 'Remove')
+            : h('button.btn.first', { type: 'button', onclick: () => step('Add a notification', choose) }, 'Back'),
+          h('button.btn', { type: 'button', onclick: action(async () => {
+            if (!element.reportValidity()) return;
+            const error = await api('POST', '/notifications/test', form()).then(() => '', (e) => e.message);
+            morph(dialog, () => {
+              result.hidden = false;
+              result.className = error ? 'is-wanted' : 'is-available';
+              result.textContent = error || 'Sent. Is it there?';
+            });
+          }) }, 'Send a test'),
+          h('button.btn.primary', {}, 'Save')));
+      body.replaceChildren(element);
+    };
+    if (channel) fill(data.services.find((s) => s.via === channel.via));
+    else choose();
+    return body;
+  });
 }
 
 function serviceForm(kind, name, example, service, draw) {
@@ -1382,7 +1519,7 @@ function drawFrame() {
 async function loadMe() {
   me = await api('GET', '/me');
   setCount('requests', me.pending);
-  setCount('settings', me.update ? 1 : 0);
+  setCount('settings', (me.update ? 1 : 0) + (me.failing ? 1 : 0));
 }
 
 function setCount(name, count) {

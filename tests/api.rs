@@ -45,7 +45,16 @@ impl Pairr {
     async fn unconnected(patience: std::time::Duration) -> Pairr {
         let mock = Mock::start("127.0.0.1:0").await;
         let folder = std::env::temp_dir().join(format!("pairr-api-{}", random_hex(8)));
-        let options = Options { tmdb_url: mock.url("tmdb"), releases_url: mock.url("github"), updater: true, patience, ..Options::default() };
+        let options = Options {
+            tmdb_url: mock.url("tmdb"),
+            releases_url: mock.url("github"),
+            telegram_url: mock.url("telegram"),
+            pushover_url: mock.url("pushover"),
+            retries: [std::time::Duration::from_millis(30); 2],
+            updater: true,
+            patience,
+            ..Options::default()
+        };
         let app = App::new(&folder, options).unwrap();
         app.create_user("admin", PASSWORD.into(), true, true).await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1020,4 +1029,183 @@ async fn updates_install_themselves_at_a_quiet_moment() {
     pairr.app.check_for_updates().await.unwrap();
     assert!(pairr.app.install_if_due().unwrap());
     assert_eq!(std::fs::read_to_string(&request).unwrap(), "99.0.1");
+}
+
+/// The values for each service, as an admin fills them in.
+fn channels(mock: &Mock) -> Vec<(&'static str, Value)> {
+    vec![
+        ("discord", json!({"url": mock.url(&format!("discord/api/webhooks/1/{MESSAGE_SECRET}")), "mention": "role", "mentionId": "42"})),
+        ("email", json!({"host": "127.0.0.1", "port": mock.mail_port.to_string(), "security": "none", "user": "pairr", "password": MESSAGE_SECRET,
+            "from": "pairr@example.com", "to": "ada@example.com, Bob <bob@example.com>"})),
+        ("telegram", json!({"token": format!("1:{MESSAGE_SECRET}"), "chat": "-1001"})),
+        ("slack", json!({"url": mock.url(&format!("slack/services/T0/B0/{MESSAGE_SECRET}"))})),
+        ("ntfy", json!({"server": mock.url("ntfy"), "topic": "pairr-requests", "token": MESSAGE_SECRET})),
+        ("pushover", json!({"user": "ada", "token": MESSAGE_SECRET})),
+        ("gotify", json!({"server": mock.url("gotify"), "token": MESSAGE_SECRET})),
+        ("webhook", json!({"url": mock.url("hook/"), "authorization": MESSAGE_SECRET})),
+    ]
+}
+
+impl Pairr {
+    /// Waits for that many messages, makes sure that no more come, and clears the list.
+    async fn messages(&self, count: usize) -> Vec<(String, Value)> {
+        for _ in 0..200 {
+            if self.mock.world().messages.len() >= count {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let messages = std::mem::take(&mut self.mock.world().messages);
+        assert_eq!(messages.len(), count, "{messages:#?}");
+        messages
+    }
+}
+
+#[tokio::test]
+async fn admins_hear_about_requests_everywhere() {
+    let pairr = Pairr::start().await;
+    let (admin, mia, bob) = (pairr.admin().await, pairr.member("mia", false).await, pairr.member("bob", true).await);
+    for (via, values) in channels(&pairr.mock) {
+        // Only one of them also wants to know about downloads that nobody has to approve.
+        let form = json!({"via": via, "on": true, "downloads": via == "webhook", "values": values, "address": "https://pairr.example.com/"});
+        admin.post("/notifications", form).await.unwrap();
+    }
+    let page = admin.get("/notifications").await;
+    assert_eq!((page.list("channels").len(), page.text("address")), (8, "https://pairr.example.com"));
+    assert!(!page.to_string().contains(MESSAGE_SECRET), "secrets stay on the server");
+    assert_eq!(page["channels"][0]["saved"], json!(["url"]));
+    assert_eq!(page["channels"][1].text("target"), "ada@example.com, Bob <bob@example.com>");
+
+    mia.post("/download", json!({"kind": "show", "id": BREAKING_BAD, "seasons": [1, 2]})).await.unwrap();
+    let id = mia.get("/requests").await.list("requests")[0].int("id");
+    let link = format!("https://pairr.example.com/#/requests/{id}");
+    let messages = pairr.messages(8).await;
+    let of = |service: &str| &messages.iter().find(|(s, _)| s == service).unwrap_or_else(|| panic!("nothing for {service}")).1;
+    let (heading, text) = ("mia requested Breaking Bad (2008)", "Show, seasons 1 and 2. Waiting for your approval.");
+
+    let discord = of("discord");
+    assert_eq!(discord.text("content"), "<@&42>");
+    let embed = &discord["embeds"][0];
+    assert_eq!((embed.text("title").replace('\\', ""), embed.text("url")), (heading.to_string(), link.as_str()));
+    let poster = embed["thumbnail"].text("url");
+    assert!(poster.starts_with("https://"), "{discord}");
+    for (service, title, body) in [("ntfy", "title", "message"), ("pushover", "title", "message"), ("gotify", "title", "message"), ("webhook", "heading", "text")] {
+        assert_eq!((of(service).text(title), of(service).text(body)), (heading, text), "{service}");
+    }
+    assert_eq!((of("ntfy").text("click"), of("ntfy").text("icon"), &of("ntfy")["tags"]), (link.as_str(), poster, &json!(["tv"])));
+    assert_eq!(of("pushover").text("url"), link);
+    assert_eq!(of("gotify")["extras"]["client::notification"]["click"].text("url"), link);
+    assert_eq!(of("telegram").text("text"), format!("<b>{heading}</b>\n{text}\n\n{link}"));
+    assert_eq!(of("telegram")["link_preview_options"].text("url"), poster);
+    assert_eq!(of("slack")["blocks"][0]["text"].text("text"), format!("<{link}|{heading}>\n{text}"));
+    let hook = of("webhook");
+    assert_eq!((hook.text("authorization"), hook.text("event"), hook.text("user"), hook.text("link")), (MESSAGE_SECRET, "requested", "mia", link.as_str()));
+    let email = of("email").as_str().unwrap();
+    for part in [&format!("Subject: {heading}"), "To: ada@example.com, \"Bob\" <bob@example.com>", "From: \"Pairr\" <pairr@example.com>", &link, "Open in Pairr"] {
+        assert!(email.contains(part) || email.replace("\"", "").contains(&part.replace("\"", "")), "{part} in {email}");
+    }
+
+    // The same again is no news. One more season is, and only that one.
+    mia.post("/download", json!({"kind": "show", "id": BREAKING_BAD, "seasons": [2, 1]})).await.unwrap();
+    pairr.messages(0).await;
+    mia.post("/download", json!({"kind": "show", "id": BREAKING_BAD, "seasons": [2, 3]})).await.unwrap();
+    assert!(pairr.messages(8).await.iter().any(|(s, m)| s == "ntfy" && m.text("message").starts_with("Show, season 3.")));
+
+    // Bob may download. What admins do themselves isn't news.
+    bob.post("/download", json!({"kind": "movie", "id": DUNE})).await.unwrap();
+    let messages = pairr.messages(1).await;
+    assert_eq!((messages[0].0.as_str(), messages[0].1.text("event"), messages[0].1.text("heading")), ("webhook", "started", "bob is downloading Dune (2021)"));
+    assert_eq!(messages[0].1.text("link"), format!("https://pairr.example.com/#/movie/{DUNE}"));
+    admin.post("/download", json!({"kind": "movie", "id": MATRIX})).await.unwrap();
+    pairr.messages(0).await;
+}
+
+#[tokio::test]
+async fn notifications_that_fail_are_sent_again() {
+    let pairr = Pairr::start().await;
+    let (admin, mia) = (pairr.admin().await, pairr.member("mia", false).await);
+    let hook = json!({"url": pairr.mock.url(&format!("discord/api/webhooks/1/{MESSAGE_SECRET}"))});
+    let saved = admin.post("/notifications", json!({"via": "discord", "name": "Our server", "on": true, "values": hook})).await.unwrap();
+    let id = saved["channels"][0].int("id");
+    let refuse = |refusals: &[(u16, &'static str, Value)]| pairr.mock.world().refusals = refusals.to_vec();
+    let last = async || admin.get("/notifications").await["channels"][0]["last"].clone();
+    let request = async |movie: i64| { mia.post("/download", json!({"kind": "movie", "id": movie})).await.unwrap(); };
+    assert!(last().await.is_null());
+
+    // A server that restarts, and one that wants a break.
+    refuse(&[(503, "", json!({"message": "Service unavailable"})), (429, "1", json!({"message": "You are being rate limited."}))]);
+    request(DUNE).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    pairr.messages(3).await;
+    assert_eq!(last().await.text("error"), "");
+    assert!(!admin.get("/me").await.flag("failing"));
+
+    // Without the poster it works.
+    refuse(&[(400, "", json!({"message": "Invalid Form Body"}))]);
+    request(MATRIX).await;
+    let messages = pairr.messages(2).await;
+    assert!(messages[0].1["embeds"][0]["thumbnail"].is_object() && messages[1].1["embeds"][0]["thumbnail"].is_null());
+    assert_eq!(last().await.text("error"), "");
+
+    // Nobody has to look at the log to find out that it stopped working. Members aren't bothered.
+    refuse(&[(404, "", json!({"message": "Unknown Webhook", "code": 10015}))]);
+    request(DUNE_TWO).await;
+    pairr.messages(1).await;
+    assert_eq!(last().await.text("error"), "Discord refused the message: Unknown Webhook");
+    assert!(admin.get("/me").await.flag("failing") && !mia.get("/me").await.flag("failing"));
+    admin.post("/notifications/test", json!({"id": id})).await.unwrap();
+    assert!(!admin.get("/me").await.flag("failing"), "a test that arrives settles it");
+    assert_eq!(pairr.messages(1).await[0].1["embeds"][0].text("title"), "A test from Pairr");
+
+    // Switched off, and then removed.
+    let path = format!("/notifications/{id}");
+    let off = admin.put(&path, json!({"via": "discord", "name": "Our server", "on": false, "values": {}})).await.unwrap();
+    assert_eq!((off["channels"][0].flag("on"), &off["channels"][0]["saved"]), (false, &json!(["url"])));
+    mia.post("/download", json!({"kind": "show", "id": SEVERANCE, "seasons": [1]})).await.unwrap();
+    pairr.messages(0).await;
+    assert!(admin.delete(&path).await.unwrap().list("channels").is_empty());
+    assert_eq!(error(admin.put(&path, json!({"via": "discord", "values": hook})).await), "Someone removed this notification in the meantime.");
+}
+
+#[tokio::test]
+async fn a_notification_can_be_tried_before_saving() {
+    let pairr = Pairr::empty().await;
+    let (admin, mia) = (pairr.admin().await, pairr.member("mia", false).await);
+    for (via, values) in channels(&pairr.mock) {
+        admin.post("/notifications/test", json!({"via": via, "values": values})).await.unwrap();
+        assert_eq!(pairr.messages(1).await[0].0, via);
+    }
+    assert!(admin.get("/notifications").await.list("channels").is_empty(), "trying doesn't save");
+
+    let expected = [
+        ("discord", "url", pairr.mock.url("discord/api/webhooks/1/wrong"), "Discord refused the message: Unknown Webhook"),
+        ("email", "password", "wrong".into(), "The mail server refused the message: 5.7.8 Username and password not accepted"),
+        ("email", "to", "nobody@example.com".into(), "The mail server refused the message: 5.1.1 No such user here"),
+        ("telegram", "token", "1:wrong".into(), "Telegram refused the message: Unauthorized"),
+        ("slack", "url", pairr.mock.url("slack/services/T0/B0/wrong"), "Slack refused the message: no_team"),
+        ("ntfy", "token", "wrong".into(), "ntfy refused the message: forbidden"),
+        ("pushover", "token", "wrong".into(), "Pushover refused the message: application token is invalid"),
+        ("gotify", "token", "wrong".into(), "Gotify refused the message: you need to provide a valid access token"),
+    ];
+    for (via, key, wrong, message) in expected {
+        let mut values = channels(&pairr.mock).into_iter().find(|(v, _)| *v == via).unwrap().1;
+        values[key] = json!(wrong);
+        assert_eq!(error(admin.post("/notifications/test", json!({"via": via, "values": values})).await), message);
+    }
+    // Nothing listens there, and the message doesn't give the secret away.
+    let gone = json!({"url": "http://127.0.0.1:9/hook/top-secret"});
+    let failure = error(admin.post("/notifications/test", json!({"via": "webhook", "values": gone})).await);
+    assert!(failure.starts_with("Webhook can't be reached: ") && !failure.contains("top-secret"), "{failure}");
+
+    for reply in [
+        mia.send(Method::GET, "/notifications", None).await,
+        mia.post("/notifications", json!({"via": "webhook", "values": {"url": "http://example.com"}})).await,
+        mia.post("/notifications/test", json!({"via": "webhook", "values": {"url": "http://example.com"}})).await,
+        mia.put("/notifications", json!({"address": "http://example.com"})).await,
+    ] {
+        assert_eq!(reply.unwrap_err().0, StatusCode::FORBIDDEN);
+    }
+    let page = admin.put("/notifications", json!({"address": "pairr.example.com/"})).await.unwrap();
+    assert_eq!(page.text("address"), "http://pairr.example.com");
 }

@@ -9,6 +9,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::notify::Channel;
 use crate::rules::Rules;
 use crate::updates::{Mode, Tried};
 
@@ -74,6 +75,10 @@ pub struct Settings {
     pub tmdb_key: String,
     pub rules: Rules,
     pub updates: Mode,
+    /// Where the admins hear about new requests.
+    pub channels: Vec<Channel>,
+    /// Where people open Pairr, for the links in messages.
+    pub address: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

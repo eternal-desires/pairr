@@ -18,6 +18,7 @@ use crate::arr::{Arr, name};
 use crate::auth::{Admin, Client, SignedIn, cookie};
 use crate::error::{Error, Result};
 use crate::media::{self, State as MediaState, backdrop, media_id, poster};
+use crate::notify::{self, News};
 use crate::rules::{self, Rules};
 use crate::store::{Decision, Kind, Preview, Request, Service, User};
 use crate::util::{Json as _, now};
@@ -25,7 +26,7 @@ use crate::util::{Json as _, now};
 type AppState = State<Arc<App>>;
 type Answer = Result<Json<Value>>;
 
-pub const CODENAME: &str = "World Premiere";
+pub const CODENAME: &str = "You've Got Mail";
 
 pub fn router(app: Arc<App>) -> Router {
     let api = Router::new()
@@ -53,6 +54,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/requests/{id}/releases", post(request_releases))
         .route("/settings", get(settings).put(save_settings))
         .route("/settings/{kind}", put(connect).delete(disconnect))
+        .route("/notifications", get(notifications).post(add_notification).put(save_address))
+        .route("/notifications/test", post(try_notification))
+        .route("/notifications/{id}", put(change_notification).delete(remove_notification))
         .route("/updates", get(updates).put(save_updates))
         .route("/updates/check", post(check_updates))
         .route("/updates/install", post(install_update))
@@ -139,6 +143,7 @@ async fn logout(State(app): AppState, client: Client, headers: HeaderMap) -> Res
 
 async fn me(State(app): AppState, SignedIn(user): SignedIn) -> Json<Value> {
     let update = app.waiting_update().filter(|_| user.admin);
+    let failing = user.admin && app.is_failing();
     Json(app.store.read(|d| {
         let pending = d.requests.iter().filter(|r| r.decision == Decision::Pending);
         json!({
@@ -154,6 +159,7 @@ async fn me(State(app): AppState, SignedIn(user): SignedIn) -> Json<Value> {
             "codename": CODENAME,
             "build": crate::assets::BUILD.as_str(),
             "update": update,
+            "failing": failing,
         })
     }))
 }
@@ -622,7 +628,7 @@ async fn download(State(app): AppState, SignedIn(user): SignedIn, Json(form): Js
     }
 
     let started = request.decision == Decision::Approved;
-    app.store.update(|d| {
+    let news = app.store.update(|d| {
         let mut pending = d.requests.iter_mut().filter(|r| {
             r.decision == Decision::Pending && r.kind == request.kind && r.media_id == request.media_id
         });
@@ -635,15 +641,22 @@ async fn download(State(app): AppState, SignedIn(user): SignedIn, Json(form): Js
                 }
             }
         } else if let Some(mine) = pending.find(|r| r.user_id == request.user_id) {
-            mine.seasons.extend(&request.seasons);
+            let more: Vec<i64> = request.seasons.iter().copied().filter(|s| !mine.seasons.contains(s)).collect();
+            mine.seasons.extend(&more);
             mine.seasons.sort();
-            mine.seasons.dedup();
-            return Ok(());
+            // Asking for the same thing twice is nothing new.
+            return Ok((!more.is_empty()).then(|| News::about(mine, more, notify::Event::Requested)));
         }
         request.id = d.next_id();
+        let event = if started { notify::Event::Started } else { notify::Event::Requested };
+        let news = News::about(&request, request.seasons.clone(), event);
         d.requests.push(request);
-        Ok(())
+        // Admins know what they do themselves.
+        Ok((!user.admin).then_some(news))
     })?;
+    if let Some(news) = news {
+        app.tell_admins(news);
+    }
     app.clear_previews().await;
     Ok(Json(json!({"started": started})))
 }
@@ -874,7 +887,7 @@ pub struct Connection {
     pub anime_folder: Option<String>,
 }
 
-fn clean_url(url: &str) -> Result<String> {
+pub fn clean_url(url: &str) -> Result<String> {
     let url = url.trim();
     if url.is_empty() {
         return Ok(String::new());
@@ -883,9 +896,6 @@ fn clean_url(url: &str) -> Result<String> {
     let parsed = reqwest::Url::parse(&full).map_err(|_| Error::bad(format!("{url} isn't a valid address.")))?;
     if !["http", "https"].contains(&parsed.scheme()) || parsed.host_str().is_none() {
         return Err(Error::bad("The address has to start with http:// or https://."));
-    }
-    if parsed.scheme() == "https" && !cfg!(feature = "tls") {
-        return Err(Error::bad("This build of Pairr can't use https:// addresses."));
     }
     Ok(full.trim_end_matches('/').to_string())
 }
@@ -1104,6 +1114,46 @@ async fn save_updates(State(app): AppState, _: Admin, Json(form): Json<UpdatesFo
         Ok(())
     })?;
     Ok(Json(app.describe_updates()))
+}
+
+// ---------------------------------------------------------------- notifications
+
+async fn notifications(State(app): AppState, _: Admin) -> Json<Value> {
+    Json(app.describe_channels())
+}
+
+async fn add_notification(State(app): AppState, _: Admin, Json(form): Json<notify::Form>) -> Answer {
+    app.save_channel(&notify::Form { id: 0, ..form })?;
+    Ok(Json(app.describe_channels()))
+}
+
+async fn change_notification(State(app): AppState, _: Admin, Path(id): Path<u64>, Json(form): Json<notify::Form>) -> Answer {
+    app.save_channel(&notify::Form { id, ..form })?;
+    Ok(Json(app.describe_channels()))
+}
+
+async fn remove_notification(State(app): AppState, _: Admin, Path(id): Path<u64>) -> Answer {
+    app.remove_channel(id)?;
+    Ok(Json(app.describe_channels()))
+}
+
+async fn try_notification(State(app): AppState, _: Admin, Json(form): Json<notify::Form>) -> Answer {
+    app.try_channel(&form).await?;
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct AddressForm {
+    address: String,
+}
+
+async fn save_address(State(app): AppState, _: Admin, Json(form): Json<AddressForm>) -> Answer {
+    let address = clean_url(&form.address)?;
+    app.store.update(|d| {
+        d.settings.address = address;
+        Ok(())
+    })?;
+    Ok(Json(app.describe_channels()))
 }
 
 // ---------------------------------------------------------------- users

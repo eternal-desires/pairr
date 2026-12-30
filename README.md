@@ -38,6 +38,7 @@ New versions install themselves. More under [Updates](#updates).
 - Members' downloads can wait for an admin's approval, or start right away, per person
 - Approving opens a list of what the indexers have, and the admin picks the download. For a show, one
   or more per season. Radarr or Sonarr can still choose, for all of it or for the seasons that are left
+- Tells the admins about new requests: Discord, email, Telegram, Slack, ntfy, Pushover, Gotify or a webhook
 - Works on phones, and can be added to the home screen
 - Updates itself, and goes back if a new version does not start
 - One small program and one data file. No database, no Node
@@ -106,7 +107,8 @@ the file and runs `/usr/local/sbin/pairr-update`, which can do nothing but get t
 
 ## Settings
 
-Radarr, Sonarr, Jellyfin, TMDB and users are managed in Pairr under **Settings**. `.env` holds the rest:
+Radarr, Sonarr, Jellyfin, TMDB, notifications and users are managed in Pairr under **Settings**. `.env`
+holds the rest:
 
 | Name | Default | |
 |---|---|---|
@@ -140,6 +142,48 @@ off, so that nothing downloads by itself. If the request is denied or withdrawn,
 again. It never deletes files. Results are kept for 15 minutes; "Search again" asks the indexers anew.
 
 "Change" at the top of the list picks another folder or quality for this title.
+
+### Notifications
+
+Under Settings > Notifications, "Add" lists where Pairr can tell the admins about a new request. You can add
+as many as you like, also several of the same kind.
+
+| | What you need |
+|---|---|
+| Discord | A webhook of the channel. Pairr can mention a role or a person with it |
+| Email | A mail account that sends the messages (SMTP). For Gmail, an [app password](https://myaccount.google.com/apppasswords) |
+| Telegram | A bot, from @BotFather, and the ID of the chat |
+| Slack | The address of an incoming webhook |
+| ntfy | A topic, on ntfy.sh or your own server |
+| Pushover | Your user key and the token of an application |
+| Gotify | Your server and the token of an application |
+| Webhook | Any address that takes a POST request |
+
+- **"Send a test"** tells you right away what's wrong, if something is.
+- **Pairr's address** is where the links in the messages go. Pairr takes it from your browser when you add the
+  first notification. If you did that at home and read messages elsewhere, put in the public address.
+- **Downloads that need no approval** are announced too, unless you untick that. What admins download
+  themselves never is.
+- A message that doesn't get through is sent again after 10 seconds and after another minute. After that,
+  Settings gets a badge and shows the reason.
+
+The webhook gets this as JSON. `event` is `requested`, `started` (a download that needed no approval) or
+`test`, `kind` is `movie` or `show`, and all fields are always there:
+
+```json
+{
+  "event": "requested",
+  "heading": "mia requested Severance (2022)",
+  "text": "Show, seasons 1 and 2. Waiting for your approval.",
+  "user": "mia",
+  "kind": "show",
+  "title": "Severance",
+  "year": 2022,
+  "seasons": [1, 2],
+  "poster": "https://...",
+  "link": "https://pairr.example.com/#/requests/12"
+}
+```
 
 ### Folders
 
@@ -220,15 +264,17 @@ yet becomes an admin when it does.
 
 Pairr connects to one Radarr and one Sonarr. A second pair, for example for 4K, isn't supported.
 
-**Backup:** copy `data/pairr.json`. It holds the API keys and password hashes, so keep it private.
+**Backup:** copy `data/pairr.json`. It holds the API keys, the tokens and passwords for notifications, and
+the hashes of the users' passwords, so keep it private.
 
 ## Security
 
 Passwords are stored as Argon2 hashes, and sessions only as hashes. Repeated wrong passwords are slowed
-down. API keys and download links stay on the server and are never sent to a browser. The container runs
-as an ordinary user with a read-only file system. The page loads its fonts from Google Fonts, and posters
+down. API keys, tokens and download links stay on the server and are never sent to a browser. The container
+runs as an ordinary user with a read-only file system. The page loads its fonts from Google Fonts, and posters
 from the addresses that Radarr and Sonarr give (TMDB and TheTVDB). Pairr itself asks GitHub for new versions,
-unless you turn that off.
+unless you turn that off. Notifications contain the name of whoever asked, the title and a link to your Pairr,
+and only go to the services that you add.
 
 ## Development
 
@@ -241,12 +287,7 @@ cargo run --example demo    # Pairr with made-up services on http://localhost:50
 
 The demo's users are `admin` and `mia`, both with the password `password`.
 
-On Windows with Rust's GNU toolchain and nothing else installed, add the options below. They leave out
-HTTPS, which needs a C compiler. They also change `Cargo.lock`; a plain `cargo metadata` restores it.
-
-```powershell
-cargo --config dev/windows.toml test --no-default-features
-```
+HTTPS needs a C compiler. On Windows, that means Rust's MSVC toolchain and the Visual Studio Build Tools.
 
 | | |
 |---|---|
@@ -254,13 +295,14 @@ cargo --config dev/windows.toml test --no-default-features
 | `src/media.rs` | Turns their answers into one list of titles, states and downloads |
 | `src/actions.rs` | Adding, searching, picking releases, moving, cancelling |
 | `src/rules.rs` | The conditions for automatic downloads |
+| `src/notify.rs` | Telling the admins about requests. A new service only needs changes here |
 | `src/api.rs`, `src/auth.rs` | What the page calls, signing in |
 | `src/updates.rs`, `pairr-update` | Looking for a new version, and the script on the server that installs it |
 | `src/store.rs` | The data file |
 | `tests/api.rs` | End-to-end tests, with the stand-ins in `tests/mock` |
 
-`tests/server.sh` installs Pairr next to the real Radarr and Sonarr, uses it and updates it. It changes the
-machine that it runs on, so it only runs on GitHub.
+`tests/server.sh` installs Pairr next to the real Radarr and Sonarr, uses it with a real mail server, ntfy and
+Gotify, and updates it. It changes the machine that it runs on, so it only runs on GitHub.
 
 To run your own build on a server, clone the repository there and use `sudo bash setup.sh --build`.
 

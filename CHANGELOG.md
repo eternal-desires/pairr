@@ -2,6 +2,13 @@
 
 Releases take their title and text from here. Pairr shows the points in Settings > Updates.
 
+## 1.4.0 "You've Got Mail"
+
+- Admins hear about new requests: on Discord, by email, on Telegram, Slack, ntfy, Pushover or Gotify, or through a webhook. Set it up in Settings > Notifications, and send a test before you save
+- The link in a message opens the list of releases for that request right away
+- If messages stop arriving, Settings shows it and says why
+- Error messages no longer hide behind an open dialog
+
 ## 1.3.0 "World Premiere"
 
 - Pairr is on GitHub now, with ready-made images for ordinary servers and for ARM, like a Raspberry Pi. Installing it is one command, and nothing is built on the server any more
